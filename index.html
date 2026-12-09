@@ -95,6 +95,10 @@ h2{font-size:14px;font-weight:600;color:var(--muted);margin:22px 4px 8px}
 .toast.error{background:var(--danger);color:#fff}
 .toast.has-link{pointer-events:auto}
 .toast a{color:inherit;font-weight:700;margin-left:8px}
+.now-change{display:inline-block;margin:5px 10px 0 0;padding:0;border:0;background:none;font:inherit;font-size:13px;font-weight:600;color:var(--run);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.ee-note{font-size:13px;color:var(--muted);margin:4px 0 0}
+.ee-when{font-size:14px;color:var(--muted);margin:-4px 0 10px}
+.detail .link.ee-btn{margin-left:8px}
 .wk-link{display:inline-block;margin-top:5px;font-size:13px;font-weight:600;color:var(--run);text-decoration:none;
   border:1px solid currentColor;border-radius:999px;padding:3px 11px}
 :focus-visible{outline:2px solid var(--go);outline-offset:2px}
@@ -289,6 +293,7 @@ a.ob-stat{text-decoration:none}
 .pb.ghost{border:1.5px dashed var(--go);background:color-mix(in srgb,var(--go) 10%,transparent);box-shadow:none;color:var(--go);font-weight:600;pointer-events:none}
 .pb.dragging{z-index:2;box-shadow:inset 3px 0 0 var(--pc),0 4px 12px rgb(0 0 0 / .18)}
 .ab{--pc:var(--muted);position:absolute;left:0;right:0;border-radius:4px;background:var(--pc);overflow:hidden;cursor:pointer}
+button.ab{border:0;padding:0;margin:0;font:inherit;color:inherit;text-align:left;display:block}
 .ab.close{background:repeating-linear-gradient(135deg,var(--pc) 0 5px,color-mix(in srgb,var(--pc) 40%,var(--surface)) 5px 10px)}
 .ab.off{background:color-mix(in srgb,var(--pc) 30%,var(--surface));outline:1px dashed color-mix(in srgb,var(--pc) 70%,var(--line));outline-offset:-1px}
 .ab-name{display:block;padding:2px 5px;font-size:11px;color:#fff;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 2px rgb(0 0 0 / .4)}
@@ -423,6 +428,7 @@ dialog.sheet::backdrop{background:rgb(10 14 20 / .45)}
         <div class="now-name" id="nowName">No timer running</div>
         <div class="now-sub" id="nowSub">Tap a project or task to start</div>
         <a class="wk-link hidden" id="workoutLink" target="_blank" rel="noopener noreferrer">Log workout ↗</a>
+        <button class="now-change hidden" id="changeBtn" type="button" aria-label="Change the running timer's task or start time">Change</button>
       </div>
       <div class="digits" id="nowDigits">0:00:00</div>
       <button class="stop hidden" id="stopBtn">Stop</button>
@@ -714,7 +720,8 @@ function toRunning(e){
     start: Date.parse(e.timeInterval.start),
     pName: p?.name || e.project?.name || 'No project',
     tName: t?.name || e.task?.name || '',
-    color: p?.color || safeColor(e.project?.color) };
+    color: p?.color || safeColor(e.project?.color),
+    desc: e.description || '', tags: e.tagIds || [], bill: !!e.billable };
 }
 
 // ---------- actions ----------
@@ -771,10 +778,145 @@ async function stop(){
 function recordStopped(entry, fallback, endIso){
   let seg = null;
   if (entry?.timeInterval?.end) seg = entryToSeg(entry, Date.now());
-  else if (fallback) seg = { ...runningSeg(fallback), e: Date.parse(endIso), live:false };
+  else if (fallback) seg = { ...runningSeg(fallback), e: Date.parse(endIso), live:false };   // desc/tags carried from the running timer
   if (!seg || !(seg.e > seg.s)) return;
   for (const v of sumCache.values()) if (seg.e > v.from && !v.segs.some(g => g.id && g.id === seg.id)) v.segs.push(seg);
   snapshotActuals(); countAdd(seg);
+}
+// ---------- change an entry after the fact ----------
+// One PUT replaces the whole entry (Clockify clears fields left out), so description, tags and billable are sent back
+// as they were. They come from the downloaded entry; if this device doesn't know them, one GET first (2 requests).
+// The running timer is edited the same way without an end: "Change" switches its task in 1 request instead of stop + start (2).
+function findSeg(id){
+  if (!id) return null;
+  if (running && running.id === id) return runningSeg();
+  let best = null;
+  for (const v of sumCache.values()) for (const g of v.segs) if (g.id === id && (!best || (best.desc === undefined && g.desc !== undefined))) best = g;
+  return best;
+}
+function entryCandidates(q){
+  if (q) return searchItems(q).slice(0, 40);
+  const out = quickItems().map(x => ({ p:x.p, t:x.t }));
+  for (const r of recent) { const x = resolveRef(r); if (x && !out.some(o => o.p === x.p && o.t === x.t)) out.push(x); }
+  return out.slice(0, 10);
+}
+const hhmm = ms => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+function atTime(dayMs, v){ const [h, m] = String(v).split(':').map(Number); const d = new Date(dayMs); d.setHours(h, m, 0, 0); return +d; }
+function openEntryEditor(id){
+  const g = findSeg(id);
+  if (!cache || !g) { toast("That entry isn't loaded on this device yet", true); return; }
+  const live = !!g.live, day0 = +startOfDay(new Date(g.s));
+  const cur = { p: g.keys[1] !== 'none' ? g.keys[1] : null, t: g.keys[2] !== 'none' ? g.keys[2] : null };
+  const ed = { ...cur };
+  const q = el('input', { class:'search', type:'search', placeholder:'Search tasks or projects', autocomplete:'off', spellcheck:'false', 'aria-label':'Change to which task?' });
+  const chosen = el('div', { class:'pick-chosen' }), pick = el('div', { class:'pick', role:'listbox', 'aria-label':'Tasks' });
+  const from = el('input', { id:'eeFrom', type:'time', step:'60', value: hhmm(g.s) });
+  const to = live ? null : el('input', { id:'eeTo', type:'time', step:'60', value: hhmm(g.e) });
+  const note = el('p', { class:'ee-note', 'aria-live':'polite' });
+  let items = [], active = 0;
+  const nameOf = ref => {
+    const p = projectsById.get(ref.p), t = ref.t ? p?.tasks.find(x => x.id === ref.t) : null;
+    if (ref.p === cur.p && ref.t === cur.t) return { name: g.names[2] !== 'No task' ? g.names[2] : g.names[1], sub: g.names[2] !== 'No task' ? g.names[1] : 'No task', color: p?.color || g.pColor };
+    return { name: t ? t.name : p?.name || 'No project', sub: t ? p.name : 'No task', color: p?.color };
+  };
+  const showChosen = () => {
+    const n = nameOf(ed), dot = el('span', { class:'dot' }); if (n.color) dot.style.background = n.color;
+    chosen.replaceChildren(dot, el('b', { text:n.name }), el('span', { class:'muted', text:n.sub }));
+  };
+  const range = () => {
+    const s = atTime(day0, from.value); let e = live ? null : atTime(day0, to.value);
+    if (e != null && e <= s) e = atTime(+addDays(new Date(day0), 1), to.value);   // ends after midnight (sleep)
+    return { s, e };
+  };
+  const showNote = () => {
+    if (!from.value || (to && !to.value)) { note.textContent = ''; return; }
+    const { s, e } = range();
+    note.textContent = live ? `Running since ${fmtT(s)}` : `${dur(e - s)}${new Date(e).getDate() !== new Date(s).getDate() ? ', ends the next day' : ''}`;
+  };
+  const draw = () => {
+    items = entryCandidates(q.value.trim()); active = Math.max(0, Math.min(active, items.length - 1));
+    if (!items.length) { pick.replaceChildren(el('div', { class:'empty', style:'padding:16px', text:'Nothing matches.' })); return; }
+    pick.replaceChildren(...items.map((c, i) => {
+      const dot = el('span', { class:'dot' }); if (c.p.color) dot.style.background = c.p.color;
+      const sel = c.p.id === ed.p && (c.t?.id || null) === ed.t;
+      return el('button', { class:`row${i === active ? ' active' : ''}`, type:'button', role:'option', 'aria-selected': String(sel),
+          onclick: () => { ed.p = c.p.id; ed.t = c.t?.id || null; active = i; showChosen(); draw(); } },
+        dot, el('span', { class:'label' }, el('div', { class:'title', text: c.t ? c.t.name : c.p.name }), el('div', { class:'meta', text: c.t ? c.p.name : (c.p.client || 'Project') })));
+    }));
+  };
+  const saveBtn = el('button', { class:'btn primary', type:'button', text:'Save' });
+  let saving = false;
+  const save = async () => {
+    if (saving) return;
+    if (!from.value || (to && !to.value)) { toast('Enter a time', true); return; }
+    const { s, e } = range(), now = Date.now();
+    if (s > now) { toast("The start can't be in the future", true); return; }
+    if (e != null && e > now + 60000) { toast("The end can't be in the future", true); return; }
+    if (e != null && e - s > DAY) { toast('An entry can be at most 24 hours', true); return; }
+    const sameTask = ed.p === cur.p && ed.t === cur.t;
+    if (sameTask && Math.floor(s / 60000) === Math.floor(g.s / 60000) && (live || Math.floor(e / 60000) === Math.floor(g.e / 60000))) { dlg.close(); return; }
+    // keep the seconds Clockify had when the minute didn't change
+    const sIso = isoOf(Math.floor(s / 60000) === Math.floor(g.s / 60000) ? g.s : s);
+    const eIso = live ? null : isoOf(Math.floor(e / 60000) === Math.floor(g.e / 60000) ? g.e : e);
+    saving = true; saveBtn.disabled = true; saveBtn.textContent = 'Saving…';
+    try {
+      let desc = g.desc, tags = g.tags, bill = g.bill;
+      if (desc === undefined) {
+        const full = await api(`/workspaces/${cache.ws}/time-entries/${g.id}`);
+        desc = full?.description || ''; tags = full?.tagIds || []; bill = !!full?.billable;
+      }
+      const body = { start: sIso, billable: !!bill, description: desc || '', tagIds: tags || [] };
+      if (eIso) body.end = eIso;
+      if (ed.p) body.projectId = ed.p;
+      if (ed.t) body.taskId = ed.t;
+      const res = await api(`/workspaces/${cache.ws}/time-entries/${g.id}`, 'PUT', body);
+      applyEntryEdit(g, res, live);
+      if (live && !sameTask) { recent = [{ p:ed.p, t:ed.t }, ...recent.filter(r => !(r.p === ed.p && r.t === ed.t))].slice(0, 8); store.set(K.recent, recent); }
+      dlg.close();
+      toast(live ? (sameTask ? `Start moved to ${fmtT(s)}` : `Now tracking ${nameOf(ed).name}`) : 'Entry updated');
+    } catch (err) {
+      if (err.status === 404) { toast('That entry no longer exists in Clockify', true); sync('user'); dlg.close(); }
+      else handleError(err);
+    } finally { saving = false; saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+  };
+  saveBtn.addEventListener('click', save);
+  q.addEventListener('input', () => { active = 0; draw(); });
+  q.addEventListener('keydown', ev => {
+    if (ev.key === 'ArrowDown') { ev.preventDefault(); active = Math.min(active + 1, items.length - 1); draw(); pick.querySelector('.active')?.scrollIntoView({ block:'nearest' }); }
+    else if (ev.key === 'ArrowUp') { ev.preventDefault(); active = Math.max(active - 1, 0); draw(); pick.querySelector('.active')?.scrollIntoView({ block:'nearest' }); }
+    else if (ev.key === 'Enter') { ev.preventDefault(); const c = items[active]; if (q.value.trim() && c) { ed.p = c.p.id; ed.t = c.t?.id || null; showChosen(); } save(); }
+  });
+  for (const x of [from, to]) if (x) x.addEventListener('input', showNote);
+  const when = fmtD(new Date(g.s), { weekday:'short', month:'short', day:'numeric' });
+  const dlg = openDialog(live ? 'Change running timer' : 'Edit entry',
+    el('p', { class:'ee-when', text: live ? `Started ${when}, ${fmtT(g.s)}` : `${when}, ${fmtT(g.s)} – ${fmtT(g.e)}` }),
+    chosen, q, pick,
+    el('div', { class:'times-row' },
+      el('div', { class:'field' }, el('label', { for:'eeFrom', text:'Start' }), from),
+      to ? el('div', { class:'field' }, el('label', { for:'eeTo', text:'End' }), to) : null),
+    note,
+    el('div', { class:'btns' }, saveBtn, el('button', { class:'btn', type:'button', text:'Cancel', onclick: () => dlg.close() })),
+    el('p', { class:'ee-note', text: 'Saving changes the entry in Clockify: 1 request.' }));
+  showChosen(); draw(); showNote();
+  if (!matchMedia('(pointer: coarse)').matches) q.focus();
+}
+// Put the edited entry into the local copies (Summary, Plan, counters) instead of downloading again.
+function applyEntryEdit(old, res, live){
+  if (live || !res?.timeInterval?.end) { if (res?.timeInterval && !res.timeInterval.end) running = toRunning(res); renderAll(); if (view === 'summary') loadSummary(); return; }
+  const ng = entryToSeg(res, Date.now());
+  for (const v of sumCache.values()) {
+    const had = v.segs.some(x => x.id === old.id);
+    v.segs = v.segs.filter(x => x.id !== old.id);
+    if ((had || ng.e > v.from) && ng.e > v.from && ng.s < v.to) v.segs.push(ng);
+  }
+  if (counts && counts.ws === cache.ws) {
+    const k0 = Math.floor(old.s / 60000);
+    const n = counts.list.length;
+    counts.list = counts.list.filter(x => !(x[0] === k0 && x[2] === old.keys[1] && x[3] === old.keys[2]));
+    if (counts.list.length !== n) saveCounts();
+  }
+  countAdd(ng); snapshotActuals();
+  renderAll(); if (view === 'summary') loadSummary();
 }
 function handleError(err){
   toast(err.message || 'Something went wrong', true);
@@ -789,12 +931,12 @@ function renderRunning(){
     card.style.borderLeftColor = running.color || 'var(--run)';
     $('nowName').textContent = running.tName || running.pName;
     $('nowSub').textContent = running.tName ? running.pName : 'No task';
-    $('stopBtn').classList.remove('hidden');
+    $('stopBtn').classList.remove('hidden'); $('changeBtn').classList.remove('hidden');
   } else {
     card.classList.remove('running'); card.style.borderLeftColor = '';
     $('nowName').textContent = 'No timer running';
     $('nowSub').textContent = cache ? 'Tap a project or task to start' : 'Connect Clockify to begin';
-    $('stopBtn').classList.add('hidden');
+    $('stopBtn').classList.add('hidden'); $('changeBtn').classList.add('hidden');
   }
   const wk = isFitness(running) ? workoutHref('button') : null, wl = $('workoutLink');
   wl.classList.toggle('hidden', !wk);
@@ -1102,6 +1244,7 @@ $('newName').addEventListener('keydown', e => { if (e.key === 'Enter') createIte
 
 // ---------- events ----------
 $('stopBtn').addEventListener('click', stop);
+$('changeBtn').addEventListener('click', () => { if (running && !busy) openEntryEditor(running.id); });
 $('closeSettingsBtn').addEventListener('click', () => showSettings(false));
 $('saveKeyBtn').addEventListener('click', connect);
 $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') connect(); });
@@ -1202,14 +1345,16 @@ function entryToSeg(e, nowMs){
     keys: [ client, e.projectId || 'none', e.taskId || 'none' ],
     names: [ client || 'No category', pr?.name || e.project?.name || 'No project',
              pr?.tasks.find(t => t.id === e.taskId)?.name || e.task?.name || 'No task' ],
-    pColor: pr?.color || safeColor(e.project?.color), live: !e.timeInterval.end
+    pColor: pr?.color || safeColor(e.project?.color), live: !e.timeInterval.end,
+    desc: e.description || '', tags: e.tagIds || [], bill: !!e.billable
   };
 }
 function runningSeg(r = running){
   if (!r) return null;
   const pr = projectsById.get(r.projectId);
   return { id: r.id, s: r.start, e: Date.now(), keys: [pr?.client || '', r.projectId || 'none', r.taskId || 'none'],
-    names: [pr?.client || 'No category', r.pName, r.tName || 'No task'], pColor: r.color, live: true };
+    names: [pr?.client || 'No category', r.pName, r.tName || 'No task'], pColor: r.color, live: true,
+    desc: r.desc, tags: r.tags, bill: r.bill };
 }
 // Cached data holds finished entries only; the running timer is added live from local state.
 function withLive(segs){ const r = runningSeg(); return r ? segs.filter(g => g.id !== r.id).concat([r]) : segs; }
@@ -1534,11 +1679,12 @@ function renderTimeline(card, W, p, segs, keyFor, colorOf, nameOf){
       text: new Date(2000, 0, 1, h % 24).toLocaleTimeString(undefined, { hour:'numeric' }) }));
   }
   card.append(chart, detail);
-  detail.append(el('span', { class:'muted', text: parts.length ? 'Tap a block to see what it was.' : 'Nothing tracked yet.' }));
+  detail.append(el('span', { class:'muted', text: parts.length ? 'Tap a block to see or edit it.' : 'Nothing tracked yet.' }));
 }
 function showSeg(detail, q){
   const t = q.g.names[2] !== 'No task' ? q.g.names[2] : q.g.names[1];
-  detail.replaceChildren(el('strong', { text: t }), el('span', { class:'muted', text: `  ${q.g.names[2] !== 'No task' ? q.g.names[1] + ', ' : ''}${fmtT(q.s)} to ${fmtT(q.e)} (${dur(q.e - q.s)})` }));
+  detail.replaceChildren(el('strong', { text: t }), el('span', { class:'muted', text: `  ${q.g.names[2] !== 'No task' ? q.g.names[1] + ', ' : ''}${fmtT(q.s)} to ${fmtT(q.e)} (${dur(q.e - q.s)})` }),
+    q.g.id ? el('button', { class:'link ee-btn', type:'button', text: q.g.live ? 'Change' : 'Edit', 'aria-label': `${q.g.live ? 'Change' : 'Edit'} ${t}, ${fmtT(q.s)} to ${fmtT(q.e)}`, onclick: () => openEntryEditor(q.g.id) }) : null);
 }
 
 function setView(v){
@@ -1697,7 +1843,7 @@ function matchKind(b, sg){
 }
 
 // Tracked time for a day: from data already downloaded (sync or Summary), else from a saved snapshot. Never fetches.
-const normSeg = g => ({ s:g.s, e:g.e, p:g.keys[1], t:g.keys[2], tn:g.names[2], pn:g.names[1], c:g.pColor });
+const normSeg = g => ({ s:g.s, e:g.e, p:g.keys[1], t:g.keys[2], tn:g.names[2], pn:g.names[1], c:g.pColor, id:g.id, live:!!g.live });
 function coveringRange(d){
   const a = +parseYmd(d), b = +addDays(parseYmd(d), 1); let best = null;
   for (const [k, v] of sumCache) if (k.startsWith(cache.ws + '|') && v.from <= a && v.to >= b && (!best || v.at > best.at)) best = v;
@@ -1924,7 +2070,9 @@ function actualPieces(a, segs, blocks){
 function pieceEl(a, pc){
   const g = pc.g, hasTask = g.tn && g.tn !== 'No task', name = hasTask ? g.tn : g.pn, h = (pc.e - pc.s) / 60000 * PX_MIN;
   const lbl = `${name}${hasTask ? ', ' + g.pn : ''}: ${fmtT(pc.s)} to ${fmtT(pc.e)} (${dur(pc.e - pc.s)}), ${{ exact:'matches plan', close:'same project as plan', off:'not in plan' }[pc.kind]}`;
-  const x = el('div', { class:`ab ${pc.kind === 'exact' ? '' : pc.kind}`, title: lbl, onclick: () => toast(lbl) }, h >= 18 ? el('span', { class:'ab-name', text:name }) : null);
+  const x = g.id
+    ? el('button', { class:`ab ${pc.kind === 'exact' ? '' : pc.kind}`, type:'button', title: lbl, 'aria-label': `${lbl}. Edit`, onclick: () => openEntryEditor(g.id) }, h >= 18 ? el('span', { class:'ab-name', text:name }) : null)
+    : el('div', { class:`ab ${pc.kind === 'exact' ? '' : pc.kind}`, title: lbl, onclick: () => toast(lbl) }, h >= 18 ? el('span', { class:'ab-name', text:name }) : null);
   x.style.top = `${(pc.s - a) / 60000 * PX_MIN}px`; x.style.height = `${Math.max(2, h - 1)}px`; x.style.setProperty('--pc', g.c || '#8A94A3');
   return x;
 }
