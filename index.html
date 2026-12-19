@@ -162,6 +162,8 @@ button.bar:hover{background:color-mix(in srgb, var(--go) 7%, transparent)}
 .trend-halo{stroke:var(--surface);stroke-width:5;opacity:.85}
 .trend-key{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);margin-top:6px}
 .trend-key i{width:18px;height:2px;border-radius:1px;background:var(--ink)}
+.trend-key{flex-wrap:wrap}
+.trend-key .work-sw{margin-left:auto;text-decoration:underline;text-underline-offset:2px;font-size:12px;padding:4px 0}
 .trend-key .part{width:10px;height:10px;border-radius:2px;opacity:.4;margin-left:10px}
 .hit{cursor:pointer;fill:transparent}
 .hit:hover,.hit.sel{fill:color-mix(in srgb, var(--ink) 7%, transparent)}
@@ -543,7 +545,7 @@ dialog.sheet::backdrop{background:rgb(10 14 20 / .45)}
 'use strict';
 const BASE = 'https://api.clockify.me/api/v1';
 const K = { key:'qt.key', cache:'qt.cache', recent:'qt.recent', fav:'qt.fav', tab:'qt.tab', ws:'qt.ws', projOpen:'qt.projOpen', sumKind:'qt.sumKind', calls:'qt.calls', backoff:'qt.backoff',
-  plan:'qt.plan', planTpl:'qt.planTpl', actual:'qt.actual', counters:'qt.counters', counts:'qt.counts', countRange:'qt.countRange', countView:'qt.countView',
+  plan:'qt.plan', planTpl:'qt.planTpl', actual:'qt.actual', counters:'qt.counters', counts:'qt.counts', countRange:'qt.countRange', countView:'qt.countView', workdays:'qt.workdays',
   meta:'qt.meta', metaOther:'qt.metaOther', logs:'qt.logs', workoutUrl:'qt.workoutUrl', planTplAt:'qt.planTplAt', atlas:'qt.atlas', kinDays:'qt.kinDays', kinGym:'qt.kinGym', nourish:'qt.nourish', nourDays:'qt.nourDays', foodSeed:'qt.foodSeed' };
 const DAY = 86400000;
 
@@ -1652,6 +1654,22 @@ function renderTaskSummary(p, segs, trail){
     new Map([[k, col]]), new Map([[k, node.name]]), [{ key:k, col }]);
 }
 
+// Averages can count Mon-Fri only, per category / project / task (deeper levels inherit it). On for Wealth unless switched off.
+const isWorkday = d => { const w = d.getDay(); return w > 0 && w < 6; };
+const workKey = n => sum.path.slice(0, n).join('/');
+function workdaysOnly(){
+  const set = store.get(K.workdays, {});
+  for (let n = sum.path.length; n > 0; n--) {
+    const v = set[workKey(n)];
+    if (typeof v === 'boolean') return v;
+    if ((sum.names[n - 1] || '').trim().toLowerCase() === 'wealth') return true;
+  }
+  return false;
+}
+function workSwitch(on){
+  return sum.path.length ? el('button', { class:'link work-sw', type:'button', text: on ? 'Count all 7 days' : 'Count Mon–Fri only',
+    onclick: () => { store.set(K.workdays, { ...store.get(K.workdays, {}), [workKey(sum.path.length)]: !on }); loadSummary(); } }) : null;
+}
 function renderColumns(card, W, p, segs, keyFor, colorOf, nameOf, slices){
   card.append(el('h4', { text:'Hours per day' }));
   const n = p.days, H = 190, padL = 30, padB = 22, padT = 6, plotW = W - padL, plotH = H - padB - padT;
@@ -1663,13 +1681,17 @@ function renderColumns(card, W, p, segs, keyFor, colorOf, nameOf, slices){
   }
   // Trend line: average of the last 7 full days up to each day. Today is still filling up, so its point uses the 7 days before it.
   // The downloaded range already reaches back one previous period + 1 day, so this needs no request (very short ranges use fewer days).
+  // Counting Mon-Fri only: any 7 days in a row hold each workday once, so the same window is used and Sat/Sun are skipped.
+  const work = workdaysOnly(), counts1 = i => !work || isWorkday(addDays(p.a, i));
   const win = Math.min(7, n + 2), today0 = +startOfDay(new Date()), before = [];
   for (let i = -win; i < 0; i++) { const ds = +addDays(p.a, i), de = +addDays(p.a, i + 1); before.push(segs.reduce((t, g) => t + overlap(g.s, g.e, ds, de), 0)); }
-  const tots = before.concat(days.map(d => d.tot));
+  const tots = before.concat(days.map(d => d.tot)), avgName = !work ? `${win}-day average` : win === 7 ? '5-workday average' : 'Workday average';
   days.forEach((d, i) => {
     if (+d.ds > today0) return;
     const end = win + i + (+d.ds === today0 ? 0 : 1);
-    d.avg = tots.slice(end - win, end).reduce((t, v) => t + v, 0) / win; d.win = win;
+    const used = tots.slice(end - win, end).filter((v, j) => counts1(end - win + j - win));
+    if (!used.length) return;
+    d.avg = used.reduce((t, v) => t + v, 0) / used.length; d.avgName = avgName;
   });
   const trend = days.map((d, i) => ({ i, avg:d.avg })).filter(q => q.avg != null);
   const maxH = Math.max(1, ...days.map(d => Math.max(d.tot, d.avg || 0))) / 3600000;
@@ -1713,13 +1735,15 @@ function renderColumns(card, W, p, segs, keyFor, colorOf, nameOf, slices){
     chart.append(svg('polyline', { class:'trend-halo', points:pts }), svg('polyline', { class:'trend', points:pts }));
   }
   card.append(chart);
-  if (showTrend) card.append(el('div', { class:'trend-key' }, el('i', { 'aria-hidden':'true' }), `${win}-day average`));
+  if (showTrend) card.append(el('div', { class:'trend-key' }, el('i', { 'aria-hidden':'true' }), avgName, workSwitch(work)));
   card.append(detail);
   const full = days.filter(d => +d.ds < today0), counted = full.length ? full : days.filter(d => +d.ds < +p.effB);   // leave today out: it isn't over
-  const avgDays = counted.length || 1, total = counted.reduce((t, d) => t + d.tot, 0);
-  const noToday = full.length && days.some(d => +d.ds === today0);
+  const avgOf = work ? counted.filter(d => isWorkday(d.ds)) : counted;
+  const avgDays = avgOf.length || 1, total = avgOf.reduce((t, d) => t + d.tot, 0);
+  const noToday = full.length && days.some(d => +d.ds === today0 && (!work || isWorkday(d.ds)));
   if (sum.selDay != null && days[sum.selDay]) showDay(detail, days[sum.selDay], colorOf, nameOf, order);
-  else detail.append(el('span', { class:'muted', text:`Average ${dur(total / avgDays)} per day${noToday ? ', not counting today' : ''}. Tap a day for its breakdown.` }));
+  else detail.append(el('span', { class:'muted', text: work && !avgOf.length ? 'No workdays to average yet. Tap a day for its breakdown.'
+    : `Average ${dur(total / avgDays)} per ${work ? 'workday (Mon–Fri)' : 'day'}${noToday ? ', not counting today' : ''}. Tap a day for its breakdown.` }));
 }
 // Ranges over LONG_DAYS: one bar per week (Clockify week start). Weeks cut off by the range, and the current week, are faded.
 // The line is the average of the last 4 full weeks; the current week's point uses the 4 before it.
@@ -1781,10 +1805,18 @@ function renderWeeks(card, W, p, segs, keyFor, colorOf, nameOf, slices){
   const key = el('div', { class:'trend-key' });
   if (showTrend) key.append(el('i', { 'aria-hidden':'true' }), `${WIN}-week average`);
   if (weeks.some(w => w.part)) { const sw = el('i', { class:'part', 'aria-hidden':'true' }); if (!showTrend) sw.style.marginLeft = '0'; sw.style.background = slices[0]?.col || 'var(--muted)'; key.append(sw, 'Part of a week'); }
+  const full = weeks.filter(w => !w.part), work = workdaysOnly(), sw = workSwitch(work);
+  if (sw) key.append(sw);
   card.append(chart, key, detail);
-  const full = weeks.filter(w => !w.part);
+  let perDay = '';
+  if (full.length) {
+    let ms = 0;
+    for (const w of full) for (let i = 0; i < 7; i++) { const a = addDays(w.ws, i); if (work && !isWorkday(a)) continue;
+      const z = +addDays(w.ws, i + 1); for (const g of segs) if (g.e > +a && g.s < z) ms += overlap(g.s, g.e, +a, z); }
+    perDay = `, ${dur(ms / (full.length * (work ? 5 : 7)))} per ${work ? 'workday (Mon–Fri)' : 'day'}`;
+  }
   if (sum.selDay != null && weeks[sum.selDay]) showWeek(detail, weeks[sum.selDay], colorOf, nameOf, order);
-  else detail.append(el('span', { class:'muted', text:`Average ${dur(full.reduce((t, w) => t + w.tot, 0) / (full.length || 1))} per full week. Tap a week for its breakdown.` }));
+  else detail.append(el('span', { class:'muted', text:`Average ${dur(full.reduce((t, w) => t + w.tot, 0) / (full.length || 1))} per full week${perDay}. Tap a week for its breakdown.` }));
   if (p.copy) card.append(el('p', { class:'hint', style:'margin:8px 0 0;font-size:12px', text:"From this device's copy of your entries, so totals can be slightly off." }));
 }
 const weekLabel = w => { const a = new Date(w.a), b = new Date(w.b - 1); return ymd(a) === ymd(b) ? fmtD(a) : `${fmtD(a)} – ${fmtD(b)}`; };
@@ -1802,7 +1834,7 @@ function showDay(detail, d, colorOf, nameOf, order){
     const dot = el('span', { class:'dot' }); dot.style.background = colorOf.get(k);
     list.append(el('span', {}, dot, `${k === OTHER ? 'Other' : nameOf.get(k)} ${dur(v)}`)); }
   detail.replaceChildren(el('strong', { text: `${fmtD(d.ds, { weekday:'long', month:'short', day:'numeric' })}: ${dur(d.tot)}` }),
-    d.avg != null ? el('span', { class:'muted', text:`  ${d.win}-day average ${dur(d.avg)}` }) : '', list);
+    d.avg != null ? el('span', { class:'muted', text:`  ${d.avgName} ${dur(d.avg)}` }) : '', list);
 }
 function renderTimeline(card, W, p, segs, keyFor, colorOf, nameOf){
   card.append(el('h4', { text:'Timeline' }));
