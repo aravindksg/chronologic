@@ -131,6 +131,7 @@ h2{font-size:14px;font-weight:600;color:var(--muted);margin:22px 4px 8px}
 .nav{width:36px;height:36px}
 .nav:disabled{opacity:.35;cursor:default}
 .custom-dates{display:flex;gap:8px;margin-top:10px;align-items:center}
+.custom-dates + .seg{margin-top:10px}
 .custom-dates input{flex:1;min-width:0;border:1px solid var(--line);background:var(--surface);border-radius:var(--radius-sm);padding:8px 10px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-lg);padding:16px;margin-top:12px}
 .card h4{margin:0 0 10px;font-size:14px;color:var(--muted);font-weight:600}
@@ -161,6 +162,7 @@ button.bar:hover{background:color-mix(in srgb, var(--go) 7%, transparent)}
 .trend-halo{stroke:var(--surface);stroke-width:5;opacity:.85}
 .trend-key{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);margin-top:6px}
 .trend-key i{width:18px;height:2px;border-radius:1px;background:var(--ink)}
+.trend-key .part{width:10px;height:10px;border-radius:2px;opacity:.4;margin-left:10px}
 .hit{cursor:pointer;fill:transparent}
 .hit:hover,.hit.sel{fill:color-mix(in srgb, var(--ink) 7%, transparent)}
 .seg-rect{cursor:pointer}
@@ -1336,7 +1338,10 @@ function period(kind = sum.kind, offset = sum.offset){
   let title;
   if (kind === 'today') title = offset === 0 ? 'Today' : offset === -1 ? 'Yesterday' : fmtD(a, { weekday:'short', month:'short', day:'numeric' });
   else if (kind === 'month') title = fmtD(a, { month:'long', year:'numeric' });
-  else title = days === 1 ? fmtD(a, { weekday:'short', month:'short', day:'numeric' }) : `${fmtD(a)} – ${fmtD(addDays(b, -1))}`;
+  else {
+    const last = addDays(b, -1), o = kind === 'custom' && a.getFullYear() !== last.getFullYear() ? { month:'short', day:'numeric', year:'numeric' } : undefined;
+    title = days === 1 ? fmtD(a, { weekday:'short', month:'short', day:'numeric' }) : `${fmtD(a, o)} – ${fmtD(last, o)}`;
+  }
   if (kind === 'week' && offset === 0) title = `This week, ${title}`;
   const cmpLabel = inProgress ? `vs same point in ${cmp}` : `vs ${cmp}`;
   return { a, b, effB, pa, pb, days, inProgress, title, cmpLabel, now };
@@ -1391,6 +1396,39 @@ async function fetchSegs(p, extraFrom){
   sumCache.set(key, v);
   snapshotActuals(); countIngest(+from, +to, segs);
   return v;
+}
+
+// Ranges over LONG_DAYS are drawn per week and read from the entry copy kept for counters, so they cost no requests
+// (first use on a device downloads that copy: about 3). A range that starts before the copy is downloaded as usual.
+const LONG_DAYS = 62;
+const countsReady = () => !!counts?.full && counts.ws === cache.ws;
+async function loadSegs(p){
+  if (p.days <= LONG_DAYS) return fetchSegs(p);
+  if (!countsReady() && +p.a >= +startOfDay(addDays(monthsBack(new Date(), 12), -7))) {
+    if (!countsLoading) { countsFailed = false; await ensureCounts(false); }
+    while (countsLoading) await new Promise(ok => setTimeout(ok, 200));
+    if (!countsReady()) throw new Error(Date.now() < backoffUntil ? `Clockify's hourly limit was reached. Try again after ${fmtClock(backoffUntil)}.` : 'Could not download your entries.');
+  }
+  const stale = () => counts.b < Math.min(+p.b, Date.now()) - DAY;
+  if (countsReady() && counts.a <= +p.a) {
+    if (stale()) await sync('missing');
+    if (!stale()) return { segs: copySegs(), from: counts.a, to: Date.now(), copy:true };
+  }
+  return fetchSegs(p);
+}
+// The copy keeps whole minutes (start rounded down, end rounded up), so take half a minute off each side:
+// back-to-back entries then meet exactly and totals don't creep up.
+function copySegs(){
+  const seen = new Map();
+  for (const d of Object.values(actuals)) for (const x of d.s || []) if (x[2] !== 'none') seen.set(x[2], { name:x[5], color:safeColor(x[6]) });
+  const tasks = new Map(cache.projects.flatMap(q => q.tasks.map(t => [t.id, t.name])));
+  return counts.list.map(([a, b, pid, tid]) => {
+    const pr = projectsById.get(pid), inset = Math.min(30000, (b - a) * 15000);
+    return { s: a * 60000 + inset, e: b * 60000 - inset, keys: [pr?.client || '', pid, tid],
+      names: [pr?.client || 'No category', pr?.name || (pid === 'none' ? 'No project' : counts.names[pid] || seen.get(pid)?.name || 'Archived project'),
+        tid === 'none' ? 'No task' : tasks.get(tid) || counts.names[tid] || 'Unnamed task'],
+      pColor: pr?.color || seen.get(pid)?.color || null, live:false };
+  });
 }
 
 function buildTree(segs, p){
@@ -1448,7 +1486,9 @@ async function loadSummary(){
   const key = `${cache.ws}|${+addDays(p.pa, -1)}|${+p.b}`;
   if (!sumCache.has(key)) { box.replaceChildren(headerEl(p), el('div', { class:'empty', text:'Loading your time…' })); }
   try {
-    const res = await fetchSegs(p);
+    const res = await loadSegs(p);
+    p.from = res.from; p.to = res.to; p.copy = !!res.copy;
+    if (p.copy && p.from > +p.pa) { p.noPrev = true; p.pa = p.pb = p.a; }   // nothing earlier to compare with
     renderRunning();
     if (token !== sum.token || view !== 'summary') return;
     renderSummary(p, withLive(res.segs));
@@ -1467,13 +1507,19 @@ function headerEl(p){
     navOK ? el('button', { class:'icon-btn nav', type:'button', 'aria-label':'Previous period', text:'‹', onclick: () => { sum.offset--; sum.selDay = sum.selSeg = null; loadSummary(); } }) : null,
     el('div', { class:'sum-title', text:p.title }),
     navOK ? el('button', { class:'icon-btn nav', type:'button', 'aria-label':'Next period', text:'›', onclick: () => { if (sum.offset < 0) { sum.offset++; sum.selDay = sum.selSeg = null; loadSummary(); } } }) : null,
-    el('button', { class:'icon-btn nav', type:'button', 'aria-label':'Reload', title:'Reload', text:'↻', onclick: () => { sumCache.delete(`${cache.ws}|${+addDays(p.pa, -1)}|${+p.b}`); loadSummary(); } }));
+    el('button', { class:'icon-btn nav', type:'button', 'aria-label':'Reload', title:'Reload', text:'↻', onclick: async () => { if (p.copy) await sync('user'); else sumCache.delete(`${cache.ws}|${+addDays(p.pa, -1)}|${+p.b}`); loadSummary(); } }));
   if (navOK) head.children[2].disabled = sum.offset >= 0;
   wrap.append(head);
   if (sum.kind === 'custom') {
     const mk = (id, val) => el('input', { type:'date', value:val, max: ymd(new Date()), 'aria-label': id === 'a' ? 'Start date' : 'End date',
       onchange: e => { if (!e.target.value) return; if (id === 'a') sum.customA = e.target.value; else sum.customB = e.target.value; sum.selDay = sum.selSeg = null; loadSummary(); } });
     wrap.append(el('div', { class:'custom-dates' }, mk('a', sum.customA), el('span', { text:'to', class:'sum-sub' }), mk('b', sum.customB)));
+    const today = startOfDay(new Date());
+    wrap.append(el('div', { class:'seg', role:'radiogroup', 'aria-label':'Quick ranges ending today' }, [3, 6, 12].map(m => {
+      const a = ymd(addDays(monthsBack(today, m), 1)), b = ymd(today);
+      return el('button', { type:'button', role:'radio', 'aria-checked': String(sum.customA === a && sum.customB === b), 'aria-label':`Last ${m} months`, text:`${m}M`,
+        onclick: () => { sum.customA = a; sum.customB = b; sum.selDay = sum.selSeg = null; loadSummary(); } });
+    })));
   }
   return wrap;
 }
@@ -1530,14 +1576,14 @@ function renderSummary(p, segs){
   donut.append(svg('text', { x:size/2, y:size/2 + 18, 'text-anchor':'middle', style:'font:12px var(--text);fill:var(--muted)', text: p.inProgress ? 'so far' : 'tracked' }));
   card.append(el('div', { class:'donut-wrap' }, donut));
   const dTot = total - node.prev;
-  card.append(el('div', { class:'sum-sub', text: `${dTot >= 0 ? '▲' : '▼'} ${dur(Math.abs(dTot))} ${p.cmpLabel}` }));
+  if (!p.noPrev) card.append(el('div', { class:'sum-sub', text: `${dTot >= 0 ? '▲' : '▼'} ${dur(Math.abs(dTot))} ${p.cmpLabel}` }));
 
   // ranked bars
   const bars = el('div', { class:'bars' });
   const max = Math.max(1, ...items.map(i => i.ms));
   for (const it of items) {
     const d = it.ms - it.prev;
-    const deltaTxt = !it.prev ? (it.ms ? 'new' : '') : !it.ms ? `▼ ${dur(it.prev)}` : Math.abs(d) < 60000 ? '±0m' : `${d > 0 ? '▲' : '▼'} ${dur(Math.abs(d))}`;
+    const deltaTxt = p.noPrev ? '' : !it.prev ? (it.ms ? 'new' : '') : !it.ms ? `▼ ${dur(it.prev)}` : Math.abs(d) < 60000 ? '±0m' : `${d > 0 ? '▲' : '▼'} ${dur(Math.abs(d))}`;
     const drill = canDrill && it.ms > 0;
     const fill = el('div', { class:'fill' }); fill.style.width = `${it.ms / max * 100}%`; fill.style.background = it.col;
     const dot = el('span', { class:'dot' }); dot.style.background = it.col;
@@ -1566,8 +1612,8 @@ function renderChartCard(box, out, p, mine, keyFor, colorOf, nameOf, slices){
   box.replaceChildren(...out);
   const width = Math.max(260, chartCard.clientWidth - 32);
   if (p.days === 1) renderTimeline(chartCard, width, p, mine, keyFor, colorOf, nameOf);
-  else if (p.days <= 62) renderColumns(chartCard, width, p, mine, keyFor, colorOf, nameOf, slices);
-  else chartCard.append(el('div', { class:'sum-sub', text:'The daily chart shows ranges of up to 62 days. Pick a shorter range to see it.' }));
+  else if (p.days <= LONG_DAYS) renderColumns(chartCard, width, p, mine, keyFor, colorOf, nameOf, slices);
+  else renderWeeks(chartCard, width, p, mine, keyFor, colorOf, nameOf, slices);
 }
 function crumbsEl(trail, p, segs){
   const crumbs = el('div', { class:'crumbs' });
@@ -1593,7 +1639,7 @@ function renderTaskSummary(p, segs, trail){
   const card = el('div', { class:'card' }, crumbsEl(trail, p, segs));
   const dot = el('span', { class:'dot' }); dot.style.background = col;
   const d = node.ms - node.prev;
-  const deltaTxt = !node.prev && node.ms ? `New ${p.cmpLabel}`
+  const deltaTxt = p.noPrev ? '' : !node.prev && node.ms ? `New ${p.cmpLabel}`
     : Math.abs(d) < 60000 ? `±0m ${p.cmpLabel}` : `${d > 0 ? '▲' : '▼'} ${dur(Math.abs(d))} ${p.cmpLabel}`;
   card.append(el('div', { class:'task-focus' },
     el('div', { class:'task-name' }, dot, el('span', { text: node.name })),
@@ -1674,6 +1720,81 @@ function renderColumns(card, W, p, segs, keyFor, colorOf, nameOf, slices){
   const noToday = full.length && days.some(d => +d.ds === today0);
   if (sum.selDay != null && days[sum.selDay]) showDay(detail, days[sum.selDay], colorOf, nameOf, order);
   else detail.append(el('span', { class:'muted', text:`Average ${dur(total / avgDays)} per day${noToday ? ', not counting today' : ''}. Tap a day for its breakdown.` }));
+}
+// Ranges over LONG_DAYS: one bar per week (Clockify week start). Weeks cut off by the range, and the current week, are faded.
+// The line is the average of the last 4 full weeks; the current week's point uses the 4 before it.
+function renderWeeks(card, W, p, segs, keyFor, colorOf, nameOf, slices){
+  const WIN = 4, H = 190, padL = 34, padB = 22, padT = 6, plotW = W - padL, plotH = H - padB - padT, now = Date.now();
+  card.append(el('h4', { text:'Hours per week' }));
+  const weeks = [], byWeek = new Map();
+  let ws = parseYmd(weekOf(ymd(p.a)));
+  for (let i = WIN; i > 0; i--) byWeek.set(+addDays(ws, -7 * i), 0);
+  for (; ws < p.b; ws = addDays(ws, 7)) {
+    const we = addDays(ws, 7), a = Math.max(+ws, +p.a), b = Math.min(+we, +p.effB);
+    byWeek.set(+ws, 0);
+    if (a < b) weeks.push({ ws, a, b, part: a > +ws || +p.b < +we || now < +we, m: new Map(), tot:0 });
+  }
+  const starts = [...byWeek.keys()];
+  for (const g of segs) {
+    for (const s of starts) if (g.e > s) { const o = overlap(g.s, g.e, s, +addDays(new Date(s), 7)); if (o) byWeek.set(s, byWeek.get(s) + o); }
+    const k = keyFor(g);
+    for (const w of weeks) { const o = overlap(g.s, g.e, w.a, w.b); if (o) { w.m.set(k, (w.m.get(k) || 0) + o); w.tot += o; } }
+  }
+  const fullAt = s => s >= p.from && +addDays(new Date(s), 7) <= Math.min(p.to, now);
+  for (const w of weeks) {
+    const at = starts.indexOf(+w.ws), end = now < +addDays(w.ws, 7) ? at : at + 1, last = starts.slice(Math.max(0, end - WIN), end);
+    if (last.length === WIN && last.every(fullAt)) w.avg = last.reduce((t, s) => t + byWeek.get(s), 0) / WIN;
+  }
+  const n = weeks.length, maxH = Math.max(1, ...weeks.map(w => Math.max(w.tot, w.avg || 0))) / 3600000;
+  const step = [1,2,5,10,20,30,40,50].find(s => maxH / s <= 4) || 50, top = Math.max(step, Math.ceil(maxH / step) * step);
+  const y = h => padT + plotH - h / top * plotH;
+  const chart = svg('svg', { class:'chart', width:W, height:H, viewBox:`0 0 ${W} ${H}`, role:'img', 'aria-label':'Hours per week chart' });
+  for (let h = 0; h <= top; h += step) {
+    chart.append(svg('line', { x1:padL, x2:W, y1:y(h), y2:y(h), style:'stroke:var(--line);stroke-width:1' }));
+    chart.append(svg('text', { x:padL - 6, y:y(h) + 4, 'text-anchor':'end', text:`${h}h` }));
+  }
+  const slot = plotW / n, bw = Math.max(1, Math.min(34, slot * 0.72)), order = slices.map(s => s.key), detail = el('div', { class:'detail' });
+  let lastX = -99;
+  weeks.forEach((w, i) => {
+    const x0 = padL + i * slot, g = svg('g', w.part ? { class:'part', opacity:.4 } : {});
+    let acc = 0;
+    for (const k of order) {
+      const v = w.m.get(k); if (!v) continue;
+      const h = v / 3600000;
+      g.append(svg('rect', { x: x0 + (slot - bw) / 2, y: y(acc + h), width:bw, height: Math.max(0.5, y(acc) - y(acc + h)), rx: Math.min(2, bw / 3), style:`fill:${colorOf.get(k)}` }));
+      acc += h;
+    }
+    g.style.pointerEvents = 'none';
+    chart.append(svg('rect', { class:`hit${sum.selDay === i ? ' sel' : ''}`, x:x0, y:padT, width:slot, height:plotH + padB, rx:Math.min(4, slot / 3),
+      onclick: () => { sum.selDay = i; chart.querySelectorAll('.hit').forEach((h2, j) => h2.classList.toggle('sel', j === i)); showWeek(detail, w, colorOf, nameOf, order); } },
+      svg('title', { text:`${weekLabel(w)}: ${dur(w.tot)}` })), g);
+    // month name under the first week that starts in it
+    const first = i > 0 && weeks[i - 1].ws.getMonth() !== w.ws.getMonth(), lx = x0 + slot / 2;
+    if (first && lx - lastX >= 26 && lx < W - 8) {
+      chart.append(svg('text', { x:lx, y:H - 6, 'text-anchor':'middle', text: w.ws.getMonth() === 0 && n > 60 ? String(w.ws.getFullYear()) : fmtD(w.ws, { month:'short' }) })); lastX = lx; }
+  });
+  const trend = weeks.map((w, i) => ({ i, avg:w.avg })).filter(q => q.avg != null), showTrend = trend.length > 1 && trend.some(q => q.avg > 0);
+  if (showTrend) {
+    const pts = trend.map(q => `${(padL + (q.i + 0.5) * slot).toFixed(1)},${y(q.avg / 3600000).toFixed(1)}`).join(' ');
+    chart.append(svg('polyline', { class:'trend-halo', points:pts }), svg('polyline', { class:'trend', points:pts }));
+  }
+  const key = el('div', { class:'trend-key' });
+  if (showTrend) key.append(el('i', { 'aria-hidden':'true' }), `${WIN}-week average`);
+  if (weeks.some(w => w.part)) { const sw = el('i', { class:'part', 'aria-hidden':'true' }); if (!showTrend) sw.style.marginLeft = '0'; sw.style.background = slices[0]?.col || 'var(--muted)'; key.append(sw, 'Part of a week'); }
+  card.append(chart, key, detail);
+  const full = weeks.filter(w => !w.part);
+  if (sum.selDay != null && weeks[sum.selDay]) showWeek(detail, weeks[sum.selDay], colorOf, nameOf, order);
+  else detail.append(el('span', { class:'muted', text:`Average ${dur(full.reduce((t, w) => t + w.tot, 0) / (full.length || 1))} per full week. Tap a week for its breakdown.` }));
+  if (p.copy) card.append(el('p', { class:'hint', style:'margin:8px 0 0;font-size:12px', text:"From this device's copy of your entries, so totals can be slightly off." }));
+}
+const weekLabel = w => { const a = new Date(w.a), b = new Date(w.b - 1); return ymd(a) === ymd(b) ? fmtD(a) : `${fmtD(a)} – ${fmtD(b)}`; };
+function showWeek(detail, w, colorOf, nameOf, order){
+  const list = el('div', { class:'detail-list' });
+  for (const k of order) { const v = w.m.get(k); if (!v) continue;
+    const dot = el('span', { class:'dot' }); dot.style.background = colorOf.get(k);
+    list.append(el('span', {}, dot, `${k === OTHER ? 'Other' : nameOf.get(k)} ${dur(v)}`)); }
+  detail.replaceChildren(el('strong', { text:`${weekLabel(w)}: ${dur(w.tot)}` }),
+    el('span', { class:'muted', text:`${w.part ? '  (part of a week)' : ''}${w.avg != null ? `  4-week average ${dur(w.avg)}` : ''}` }), list);
 }
 function showDay(detail, d, colorOf, nameOf, order){
   const list = el('div', { class:'detail-list' });
@@ -2627,6 +2748,11 @@ function saveCounters(){ counters.at = Date.now(); store.set(K.counters, counter
 
 // ----- local entry copy -----
 const saveCounts = () => store.set(K.counts, counts);
+// Task names, plus names of projects missing from the project list (archived ones).
+function noteNames(g){
+  if (g.keys[2] !== 'none') counts.names[g.keys[2]] = g.names[2];
+  if (g.keys[1] !== 'none' && !projectsById.has(g.keys[1])) counts.names[g.keys[1]] = g.names[1];
+}
 function countIngest(a, b, segs){
   if (!cache) return;
   if (!counts || counts.ws !== cache.ws) counts = { ws: cache.ws, a, b, full:false, list:[], names:{} };
@@ -2637,7 +2763,7 @@ function countIngest(a, b, segs){
   for (const g of segs) {
     const x = [Math.floor(g.s / 60000), Math.ceil(g.e / 60000), g.keys[1], g.keys[2]], k = `${x[0]}|${x[2]}|${x[3]}`;
     if (!have.has(k)) { counts.list.push(x); have.add(k); }
-    if (g.keys[2] !== 'none') counts.names[g.keys[2]] = g.names[2];
+    noteNames(g);
   }
   counts.list.sort((x, y) => x[0] - y[0]);
   counts.a = Math.min(counts.a, a); counts.b = Math.max(counts.b, b);
@@ -2648,7 +2774,7 @@ function countAdd(g){
   const x = [Math.floor(g.s / 60000), Math.ceil(g.e / 60000), g.keys[1], g.keys[2]];
   if (counts.list.some(y => y[0] === x[0] && y[2] === x[2] && y[3] === x[3])) return;
   counts.list.push(x); counts.list.sort((p, q) => p[0] - q[0]);
-  if (g.keys[2] !== 'none') counts.names[g.keys[2]] = g.names[2];
+  noteNames(g);
   saveCounts();
 }
 // When the app was away for more than the sync window, the sync request reaches back to where the copy ends.
