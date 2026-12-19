@@ -156,6 +156,11 @@ button.bar:hover{background:color-mix(in srgb, var(--go) 7%, transparent)}
 .chart{width:100%;display:block;overflow:visible}
 .chart text{font:11px var(--text);fill:var(--muted)}
 .chart .today-lbl{fill:var(--ink);font-weight:600}
+.trend,.trend-halo{fill:none;stroke-linejoin:round;stroke-linecap:round;pointer-events:none}
+.trend{stroke:var(--ink);stroke-width:2}
+.trend-halo{stroke:var(--surface);stroke-width:5;opacity:.85}
+.trend-key{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);margin-top:6px}
+.trend-key i{width:18px;height:2px;border-radius:1px;background:var(--ink)}
 .hit{cursor:pointer;fill:transparent}
 .hit:hover,.hit.sel{fill:color-mix(in srgb, var(--ink) 7%, transparent)}
 .seg-rect{cursor:pointer}
@@ -1610,7 +1615,18 @@ function renderColumns(card, W, p, segs, keyFor, colorOf, nameOf, slices){
     for (const g of segs) { const o = overlap(g.s, g.e, +ds, Math.min(+de, +p.effB)); if (o) { const k = keyFor(g); m.set(k, (m.get(k) || 0) + o); tot += o; } }
     days.push({ ds, m, tot });
   }
-  const maxH = Math.max(1, ...days.map(d => d.tot)) / 3600000;
+  // Trend line: average of the last 7 full days up to each day. Today is still filling up, so its point uses the 7 days before it.
+  // The downloaded range already reaches back one previous period + 1 day, so this needs no request (very short ranges use fewer days).
+  const win = Math.min(7, n + 2), today0 = +startOfDay(new Date()), before = [];
+  for (let i = -win; i < 0; i++) { const ds = +addDays(p.a, i), de = +addDays(p.a, i + 1); before.push(segs.reduce((t, g) => t + overlap(g.s, g.e, ds, de), 0)); }
+  const tots = before.concat(days.map(d => d.tot));
+  days.forEach((d, i) => {
+    if (+d.ds > today0) return;
+    const end = win + i + (+d.ds === today0 ? 0 : 1);
+    d.avg = tots.slice(end - win, end).reduce((t, v) => t + v, 0) / win; d.win = win;
+  });
+  const trend = days.map((d, i) => ({ i, avg:d.avg })).filter(q => q.avg != null);
+  const maxH = Math.max(1, ...days.map(d => Math.max(d.tot, d.avg || 0))) / 3600000;
   const step = [1,2,3,4,6,8,12,24].find(s => maxH / s <= 4) || 24;
   const top = Math.max(step, Math.ceil(maxH / step) * step);
   const y = h => padT + plotH - h / top * plotH;
@@ -1645,18 +1661,27 @@ function renderColumns(card, W, p, segs, keyFor, colorOf, nameOf, slices){
     }
     g.style.pointerEvents = 'none';
   });
-  card.append(chart, detail);
-  const avgDays = days.filter(d => +d.ds < +p.effB).length || 1;
-  const total = days.reduce((t, d) => t + d.tot, 0);
+  const showTrend = trend.length > 1 && trend.some(q => q.avg > 0);
+  if (showTrend) {
+    const pts = trend.map(q => `${(padL + (q.i + 0.5) * slot).toFixed(1)},${y(q.avg / 3600000).toFixed(1)}`).join(' ');
+    chart.append(svg('polyline', { class:'trend-halo', points:pts }), svg('polyline', { class:'trend', points:pts }));
+  }
+  card.append(chart);
+  if (showTrend) card.append(el('div', { class:'trend-key' }, el('i', { 'aria-hidden':'true' }), `${win}-day average`));
+  card.append(detail);
+  const full = days.filter(d => +d.ds < today0), counted = full.length ? full : days.filter(d => +d.ds < +p.effB);   // leave today out: it isn't over
+  const avgDays = counted.length || 1, total = counted.reduce((t, d) => t + d.tot, 0);
+  const noToday = full.length && days.some(d => +d.ds === today0);
   if (sum.selDay != null && days[sum.selDay]) showDay(detail, days[sum.selDay], colorOf, nameOf, order);
-  else detail.append(el('span', { class:'muted', text:`Average ${dur(total / avgDays)} per day. Tap a day for its breakdown.` }));
+  else detail.append(el('span', { class:'muted', text:`Average ${dur(total / avgDays)} per day${noToday ? ', not counting today' : ''}. Tap a day for its breakdown.` }));
 }
 function showDay(detail, d, colorOf, nameOf, order){
   const list = el('div', { class:'detail-list' });
   for (const k of order) { const v = d.m.get(k); if (!v) continue;
     const dot = el('span', { class:'dot' }); dot.style.background = colorOf.get(k);
     list.append(el('span', {}, dot, `${k === OTHER ? 'Other' : nameOf.get(k)} ${dur(v)}`)); }
-  detail.replaceChildren(el('strong', { text: `${fmtD(d.ds, { weekday:'long', month:'short', day:'numeric' })}: ${dur(d.tot)}` }), list);
+  detail.replaceChildren(el('strong', { text: `${fmtD(d.ds, { weekday:'long', month:'short', day:'numeric' })}: ${dur(d.tot)}` }),
+    d.avg != null ? el('span', { class:'muted', text:`  ${d.win}-day average ${dur(d.avg)}` }) : '', list);
 }
 function renderTimeline(card, W, p, segs, keyFor, colorOf, nameOf){
   card.append(el('h4', { text:'Timeline' }));
