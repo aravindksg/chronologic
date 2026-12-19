@@ -119,6 +119,10 @@ h2{font-size:14px;font-weight:600;color:var(--muted);margin:22px 4px 8px}
 .seg{display:flex;background:var(--bg);border:1px solid var(--line);border-radius:999px;padding:3px;margin-top:12px}
 .seg button{flex:1;border:0;background:none;border-radius:999px;padding:8px 6px;cursor:pointer;color:var(--muted)}
 .seg button[aria-checked="true"]{background:var(--surface);color:var(--ink);font-weight:600;box-shadow:0 0 0 1px var(--line)}
+.color-list{margin:0 -4px}
+.color-list .row{padding:8px 4px;min-height:46px;gap:8px}
+.color-list .row .dot{width:16px;height:16px}
+.color-list .swatches{padding:4px 4px 12px}
 .swatches{display:flex;flex-wrap:wrap;gap:8px}
 .swatch{width:30px;height:30px;border-radius:50%;border:2px solid transparent;cursor:pointer;padding:0}
 .swatch[aria-checked="true"]{border-color:var(--ink);box-shadow:inset 0 0 0 2px var(--surface)}
@@ -484,6 +488,7 @@ dialog.sheet::backdrop{background:rgb(10 14 20 / .45)}
     <div class="btns">
       <button class="btn primary" id="saveKeyBtn">Save and connect</button>
       <button class="btn hidden" id="refreshBtn">Reload projects</button>
+      <button class="btn hidden" id="colorsBtn">Project colors</button>
       <button class="btn danger hidden" id="forgetBtn">Forget key</button>
       <button class="btn hidden" id="closeSettingsBtn">Close</button>
     </div>
@@ -1137,7 +1142,7 @@ function showSettings(open){
   $('settings').classList.toggle('hidden', !open);
   const connected = !!(apiKey && cache);
   $('keyInput').value = ''; $('keyInput').placeholder = apiKey ? 'Key saved. Paste a new one to replace it.' : 'Paste your API key';
-  ['refreshBtn','forgetBtn','closeSettingsBtn','usage','workoutField'].forEach(id => $(id).classList.toggle('hidden', !connected));
+  ['refreshBtn','colorsBtn','forgetBtn','closeSettingsBtn','usage','workoutField'].forEach(id => $(id).classList.toggle('hidden', !connected));
   $('workoutUrl').value = workoutUrl;
   if (connected) showUsage();
   $('atlasLine').classList.toggle('hidden', !ATLAS); atlasShow();
@@ -1163,7 +1168,11 @@ async function connect(){
 }
 
 // ---------- create ----------
-const COLORS = ['#F44336','#E91E63','#9C27B0','#673AB7','#3F51B5','#2196F3','#03A9F4','#009688','#4CAF50','#8BC34A','#FF9800','#795548','#607D8B'];
+// One set of colors for categories, projects and tasks. Wealth / Body / Family keep the first three at every level.
+const PALETTE = ['#257DE0','#F47230','#00B894','#F2A600','#EE7FAC','#008A17','#6A4CE2','#EC4647'];
+const COLORS = [...PALETTE, '#19A7C4', '#8D6E63', '#8A9A1E', '#5F7A8A'];
+const NAMED = { wealth:PALETTE[0], body:PALETTE[1], family:PALETTE[2] };
+const namedColor = n => NAMED[(n || '').trim().toLowerCase()] || null;
 let createType = 'task', newColor = COLORS[0];
 function openCreate(opts = {}){
   if (!cache) { showSettings(true); return; }
@@ -1206,6 +1215,81 @@ function applyCreateType(){
   sw.replaceChildren(...COLORS.map(c => { const b = el('button', { class:'swatch', type:'button', role:'radio', 'aria-label':c, 'aria-checked': String(c === newColor),
     onclick: () => { newColor = c; sw.querySelectorAll('.swatch').forEach(x => x.setAttribute('aria-checked', String(x === b))); } });
     b.style.background = c; return b; }));
+}
+// ---------- project colors (stored in Clockify) ----------
+// A project named Wealth / Body / Family, or the only project in its category, takes that color; the rest get the next unused one.
+// Projects already using the new set keep what they have, so reopening never undoes a choice.
+function suggestColors(){
+  const out = new Map(), used = new Set(Object.values(NAMED)), left = [];
+  for (const p of cache.projects) {
+    const c = COLORS.find(x => sameColor(x, p.color)) || namedColor(p.name) || (p.client && cache.projects.filter(q => q.client === p.client).length === 1 ? catColor(p.client) : null);
+    if (c) { out.set(p.id, c); used.add(c); } else left.push(p);
+  }
+  const free = COLORS.filter(c => !used.has(c)), pool = free.length ? free : COLORS;
+  left.forEach((p, i) => out.set(p.id, pool[i % pool.length]));
+  return out;
+}
+const sameColor = (a, b) => (a || '').toLowerCase() === (b || '').toLowerCase();
+function openColors(){
+  if (!cache?.projects.length) { toast('No projects loaded yet', true); return; }
+  const pick = suggestColors(), list = el('div', { class:'color-list' }), note = el('p', { class:'ee-note', 'aria-live':'polite' });
+  let open = null, saving = false;
+  const changed = () => cache.projects.filter(p => !sameColor(pick.get(p.id), p.color));
+  const saveBtn = el('button', { class:'btn primary', type:'button', onclick: () => save() });
+  const dotOf = c => { const d = el('span', { class:'dot' }); if (c) d.style.background = c; return d; };
+  const draw = () => {
+    list.replaceChildren(...cache.projects.map(p => {
+      const c = pick.get(p.id), diff = !sameColor(c, p.color);
+      const row = el('button', { class:'row', type:'button', 'aria-expanded': String(open === p.id), 'aria-label':`${p.name}, ${diff ? 'new color' : 'no change'}. Choose a color`,
+          onclick: () => { open = open === p.id ? null : p.id; draw(); } },
+        el('span', { class:'label' }, el('div', { class:'title', text:p.name }), el('div', { class:'meta', text:p.client || 'No category' })),
+        diff ? dotOf(p.color) : null, diff ? el('span', { class:'muted', 'aria-hidden':'true', text:'→' }) : null, dotOf(c));
+      if (open !== p.id) return row;
+      const opts = p.color && !COLORS.some(x => sameColor(x, p.color)) ? [p.color, ...COLORS] : COLORS;
+      return el('div', {}, row, el('div', { class:'swatches', role:'radiogroup', 'aria-label':`Color for ${p.name}` }, opts.map(x => {
+        const b = el('button', { class:'swatch', type:'button', role:'radio', 'aria-label': sameColor(x, p.color) ? `${x}, current` : x, 'aria-checked': String(sameColor(x, c)),
+          onclick: () => { pick.set(p.id, x); open = null; draw(); } });
+        b.style.background = x; return b; })));
+    }));
+    const n = changed().length, room = 30 - callsLastHour();
+    saveBtn.disabled = saving || !n;
+    saveBtn.textContent = saving ? 'Saving…' : n ? `Save ${n} color${n === 1 ? '' : 's'} to Clockify` : 'Nothing to change';
+    if (!saving) note.textContent = !n ? '' : `${n + 1} requests: 1 to read your projects, then 1 per color.` +
+      (n + 1 > room ? ` This device has about ${Math.max(0, room)} of Clockify's 30 an hour left, so some may have to wait. Finished ones are kept.` : '');
+  };
+  const save = async () => {
+    const todo = changed(); if (saving || !todo.length) return;
+    saving = true; draw(); let done = 0;
+    try {
+      // An update replaces the project's settings, so send back what Clockify has now and change only the color.
+      const raw = new Map((await getAll(`/workspaces/${cache.ws}/projects?archived=false`)).map(x => [x.id, x]));
+      for (const p of todo) {
+        note.textContent = `Saving ${done + 1} of ${todo.length}…`;
+        const o = raw.get(p.id); if (!o) continue;   // archived or deleted since the last reload
+        const body = { name:o.name, color:pick.get(p.id), billable:!!o.billable, isPublic:!!o.public, archived:false, note:o.note || '' };
+        if (o.clientId) body.clientId = o.clientId;
+        const res = await api(`/workspaces/${cache.ws}/projects/${p.id}`, 'PUT', body);
+        applyProjectColor(p, safeColor(res?.color) || body.color); done++;
+        const keep = x => JSON.stringify([x.name, x.clientId || '', !!x.billable, !!x.public, x.note || '', x.hourlyRate?.amount || 0]);
+        if (res && keep(res) !== keep(o)) throw new ApiError(0, `Stopped: Clockify changed more than the color of ${p.name}. Check that project on the website.`);
+      }
+      toast(`Saved ${done} color${done === 1 ? '' : 's'}`); dlg.close();
+    } catch (err) { if (done) toast(`Saved ${done} of ${todo.length}. ${err.message || ''}`, true); else handleError(err); }
+    finally { saving = false; store.set(K.cache, cache); store.set(K.actual, actuals); draw(); renderAll(); }
+  };
+  const dlg = openDialog('Project colors',
+    el('p', { class:'ee-when', text:'Suggested colors are filled in. Tap a project to choose another. Nothing changes until you save; saved colors also show on the Clockify website.' }),
+    list, note,
+    el('div', { class:'btns' }, saveBtn, el('button', { class:'btn', type:'button', text:'Keep all current', onclick: () => { for (const p of cache.projects) pick.set(p.id, p.color); open = null; draw(); } }),
+      el('button', { class:'btn', type:'button', text:'Close', onclick: () => dlg.close() })));
+  draw();
+}
+// Recolor what is already downloaded instead of fetching it again.
+function applyProjectColor(p, c){
+  p.color = c;
+  for (const v of sumCache.values()) for (const g of v.segs) if (g.keys[1] === p.id) g.pColor = c;
+  for (const d of Object.values(actuals)) for (const x of d.s || []) if (x[2] === p.id) x[6] = c;
+  if (running?.projectId === p.id) running.color = c;
 }
 function closeCreate(){ $('create').classList.add('hidden'); }
 async function createItem(){
@@ -1257,6 +1341,7 @@ $('changeBtn').addEventListener('click', () => { if (running && !busy) openEntry
 $('closeSettingsBtn').addEventListener('click', () => showSettings(false));
 $('saveKeyBtn').addEventListener('click', connect);
 $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') connect(); });
+$('colorsBtn').addEventListener('click', openColors);
 $('refreshBtn').addEventListener('click', async () => {
   $('refreshBtn').disabled = true;
   try { await refreshData(true); await sync('user'); } catch (err) { handleError(err); }
@@ -1296,7 +1381,6 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 setInterval(() => { if (running) tick(); }, 1000);
 
 // ---------- summary ----------
-const PALETTE = ['#2F7FD8','#E4572E','#2E9E5B','#E0A21B','#8E5BD8','#17A2A2','#D65DB1','#7C8B2C','#B5693C','#5C6BC0'];
 const OTHER = '__other';
 const WD = { SUNDAY:0, MONDAY:1, TUESDAY:2, WEDNESDAY:3, THURSDAY:4, FRIDAY:5, SATURDAY:6 };
 let view = 'timer';
@@ -1449,10 +1533,11 @@ function buildTree(segs, p){
 }
 function catColor(key){
   if (!key) return '#8A94A3';
-  const names = (cache.clients || []).map(c => c.name);
+  if (namedColor(key)) return namedColor(key);
+  const names = (cache.clients || []).map(c => c.name).filter(n => !namedColor(n)), rest = PALETTE.slice(3);
   let i = names.indexOf(key);
   if (i < 0) { i = 0; for (const ch of key) i = (i * 31 + ch.charCodeAt(0)) >>> 0; }
-  return PALETTE[i % PALETTE.length];
+  return rest[i % rest.length];
 }
 function colorFor(item, rank){
   if (item.key === OTHER) return '#9AA3AF';
